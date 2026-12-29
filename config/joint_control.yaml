@@ -16,6 +16,7 @@
 /**/joystick_input_node:
   ros__parameters:
     input_timeout: 0.25
+    toggle_active_button: 0  # Bridge TX or local joystick enable with middleware.
     next_button: 5
     previous_button: 4
     position_plus_button: -1

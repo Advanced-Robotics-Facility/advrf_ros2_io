@@ -36,22 +36,33 @@ public:
     if (toggle_active_button_ < -1 ||
         (toggle_active_button_ >= 0 && !used.insert(toggle_active_button_).second))
       throw std::invalid_argument("toggle_active_button must be distinct or -1 to disable");
-    if (toggle_active_button_ >= 0)
+    const auto activation_mode = declare_parameter<std::string>("activation_mode", "bridge");
+    if (activation_mode != "bridge" && activation_mode != "local")
+      throw std::invalid_argument("activation_mode must be bridge or local");
+    local_activation_ = activation_mode == "local";
+    if (local_activation_ && toggle_active_button_ < 0)
+      throw std::invalid_argument("local activation requires toggle_active_button");
+    if (local_activation_)
+      RCLCPP_INFO(get_logger(), "Joystick locally disabled; toggle it on before moving");
+    if (!local_activation_ && toggle_active_button_ >= 0)
     {
       active_client_ = create_client<SetActive>("ecat/set_active_tx");
       active_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() { check_toggle(); });
     }
-    active_state_ = create_subscription<std_msgs::msg::Bool>(
-        "ecat/active", rclcpp::QoS(1).reliable().transient_local(),
-        [this](std_msgs::msg::Bool::ConstSharedPtr state)
-        {
-          if (!bridge_active_ || *bridge_active_ != state->data)
+    if (!local_activation_)
+    {
+      active_state_ = create_subscription<std_msgs::msg::Bool>(
+          "ecat/active", rclcpp::QoS(1).reliable().transient_local(),
+          [this](std_msgs::msg::Bool::ConstSharedPtr state)
           {
-            axis_armed_ = false;
-            publish_axis(0);
-          }
-          bridge_active_ = state->data;
-        });
+            if (!bridge_active_ || *bridge_active_ != state->data)
+            {
+              axis_armed_ = false;
+              publish_axis(0);
+            }
+            bridge_active_ = state->data;
+          });
+    }
     axis_index_ = declare_parameter("position_axis", 1);
     speed_axis_ = declare_parameter("speed_axis", -1);
     if (speed_axis_ < -1)
@@ -101,6 +112,15 @@ private:
 
   void toggle_active()
   {
+    if (local_activation_)
+    {
+      local_enabled_ = !local_enabled_;
+      axis_armed_ = false;
+      publish_axis(0);
+      RCLCPP_INFO(get_logger(), "Joystick commands locally %s; motor power is unchanged",
+                  local_enabled_ ? "enabled" : "disabled");
+      return;
+    }
     if (active_request_) return;
     if (!bridge_active_ || !active_client_->service_is_ready())
     {
@@ -138,6 +158,11 @@ private:
     }
   }
 
+  bool movement_enabled() const
+  {
+    return local_activation_ ? local_enabled_ : bridge_active_.value_or(false);
+  }
+
   void dispatch(uint8_t action)
   {
     if (action != Event::POSITION_PLUS && action != Event::POSITION_MINUS)
@@ -146,7 +171,7 @@ private:
     }
 
     if ((action == Event::POSITION_PLUS || action == Event::POSITION_MINUS) &&
-        !bridge_active_.value_or(false)) return;
+        !movement_enabled()) return;
 
     Event message;
     message.action = action;
@@ -204,6 +229,12 @@ private:
     {
       previous_buttons_ = message.buttons;
       axis_armed_ = false;
+      if (local_activation_ && local_enabled_)
+      {
+        local_enabled_ = false;
+        publish_axis(0);
+        RCLCPP_WARN(get_logger(), "Joystick input interrupted; local commands disabled");
+      }
     }
 
     handle_buttons(message, first);
@@ -240,7 +271,7 @@ private:
 
   void handle_axes(const sensor_msgs::msg::Joy &message)
   {
-    if (!bridge_active_.value_or(false))
+    if (!movement_enabled())
     {
       axis_armed_ = false;
       publish_axis(0);
@@ -296,6 +327,8 @@ private:
   }
 
   int toggle_active_button_ = -1;
+  bool local_activation_ = false;
+  bool local_enabled_ = false;
   std::optional<bool> bridge_active_;
   ActiveClient::SharedPtr active_client_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr active_state_;
